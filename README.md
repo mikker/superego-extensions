@@ -8,7 +8,6 @@ Mikkel's [Superego](https://github.com/githubnext/superego) extensions. Follow e
 | [email](extensions/email/README.md#set-up) | Read, triage and send mail over JMAP. Defaults to Fastmail. Set the token and server in Settings → Email. |
 | [firecrawl](extensions/firecrawl/README.md#setup) | Searches the web, reads pages as Markdown and crawls sites. Set the key in Settings → Models & Providers or `FIRECRAWL_API_KEY`. |
 | [gunk](extensions/gunk/README.md#setup) | Browses, publishes, edits, shares and watches Gunk items. Set the server and token in Settings → Gunk. |
-| [image-compression](extensions/image-compression/README.md) | Sends smaller images to the model while keeping originals in the thread. Off by default; enable in Settings → Image compression. |
 | [run](extensions/run/README.md#config) | Starts or restarts the dev command in `.superego/run.json` with ⌃R. Requires the bundled Processes extension. |
 | [tickets](extensions/tickets/README.md) | Adds a read-only pane, mentions and search tools for tk tickets in `.tickets/`. |
 
@@ -19,8 +18,13 @@ superego profile install git:github.com/mikker/superego-extensions
 ```
 
 Superego requires a `profiles/` directory even for extension-only sources. The `.gitkeep` file preserves that
-otherwise empty directory in Git. This installs all seven extensions and no profiles. Choose which extensions to
+otherwise empty directory in Git. This installs all six extensions and no profiles. Choose which extensions to
 use in Settings → Extensions & MCP.
+
+## Image compression
+
+Superego now handles image compression in **Settings → Image compression**. Your existing settings carry over.
+If you use compression on an older build, keep this repository at `7c16ad9` until you upgrade Superego.
 
 ## Migrating from superego-profiles
 
