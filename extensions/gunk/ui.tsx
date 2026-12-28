@@ -1,10 +1,11 @@
 // gunk, UI half: the `gunk` pane (an item browser when opened without one: this thread's references, the project's pin,
 // the server's items; an item's App/Doc/Data/History tabs, share, watch, pin and binding controls when showing one, or
 // why it can't be shown), @gunk: composer mentions by reference, link handlers, header chip, pane suggestion, tool rows.
+import { Draft } from './draft.ts'
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowClockwiseIcon, ArrowCounterClockwiseIcon, ArrowLeftIcon, ArrowSquareOutIcon, BellIcon, call, ChatTextIcon, CheckIcon, CopyIcon,
-  defineUiExtension, factsOf, FileTextIcon, GlobeIcon, has, HeaderChip, insertInComposer, List, ListItem, MagnifyingGlassIcon, Markdown,
+  defineUiExtension, factsOf, FileTextIcon, GlobeIcon, has, HeaderChip, insertInComposer, List, ListItem, MagnifyingGlassIcon, TextEditor,
   mentionRef, PaneAction, PaneHeader, PaneMessage, PaneNote, PaneTabs, PaneToolbar, PushPinIcon, ShapesIcon, SparkleIcon, TextField,
   ThreadMenuItem, useDispatch, useMethod, usePaneMention, useValue, WarningIcon, XIcon,
   type MachineEntry, type PaneProps, type PaneSuggestion, type ThreadInfo,
@@ -282,7 +283,9 @@ function at(value: unknown, pointer: string): unknown {
 function GunkPane({ machine, thread, pane }: PaneProps) {
   const params = (pane.params ?? {}) as { ref?: string; item?: string; title?: string; tab?: PaneTab }
   const [target, setTarget] = useState<string>((params.ref ?? params.item ?? '').trim())
-  const [tab, setTab] = useState<PaneTab>(params.tab ?? 'app')
+  const [chosenTab, setTab] = useState(params.tab)
+  const [drafts] = useState(() => new Map<string, Draft>())
+  const [, redraw] = useState(0)
   const [nonce, setNonce] = useState(0)
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState<'view' | 'edit' | null>(null)
@@ -294,25 +297,51 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
 
   useEffect(() => {
     setTarget((params.ref ?? params.item ?? '').trim())
-  }, [params.ref, params.item])
-
-  useEffect(() => {
-    if (params.tab) setTab(params.tab)
-  }, [params.tab])
+    setTab(params.tab)
+  }, [params.ref, params.item, params.tab])
 
   const watches = useValue<WatchEntry[]>(machine, WATCHES_VALUE, { scope: thread.id }) ?? []
   const st = useValue<GunkThreadState>(machine, REFS_VALUE, { scope: thread.id }) ?? EMPTY_STATE
 
   const ok = usable(machine) && Boolean(target)
+  const includeContent = !!chosenTab && chosenTab !== 'app'
   const { data, error, loading } = useMethod<GunkOpenView>(
     machine.id,
     'gunk.open',
-    { target, thread: thread.id, includeContent: tab !== 'app' },
-    { enabled: ok, refresh: `${nonce}:${tab === 'app' ? 'app' : thread.activeAt}` },
+    { target, thread: thread.id, includeContent },
+    { enabled: ok, refresh: `${nonce}:${includeContent ? thread.activeAt : 'app'}` },
   )
   const pin = useMethod<PinView>(machine.id, 'gunk.pin', { thread: thread.id }, { enabled: ok, refresh: nonce })
 
   const ref: RefView | undefined = data?.ref
+  const tab = chosenTab ?? (ref?.app ? 'app' : 'doc')
+  useEffect(() => {
+    if (!chosenTab && ref && !ref.app) setTab('doc')
+  }, [chosenTab, ref?.alias, ref?.app])
+
+  const place = `gunk:${machine.id}:${thread.id}:${ref?.alias}`
+  const draft = drafts.get(place)
+  useEffect(() => {
+    if (data?.state !== 'ok' || typeof data.body !== 'string') return
+    const item = data.ref.alias
+    const existing = drafts.get(place)
+    if (existing) return existing.refresh(data.body, data.item.textRev)
+    drafts.set(place, new Draft(data.body, data.item.textRev, async (body, ifRev) => {
+      const result = await dispatch('gunk.saveText', { thread: thread.id, item, body, ifRev }, { machine: machine.id }) as { textRev: number }
+      return result.textRev
+    }, () => redraw((n) => n + 1)))
+    redraw((n) => n + 1)
+  }, [data, place])
+
+  useEffect(() => {
+    setSelection('')
+    return () => {
+      if (!draft || draft.error) return
+      if (draft.dirty || draft.saving) void draft.save()
+      else drafts.delete(place)
+    }
+  }, [draft, place])
+
   usePaneMention(ref ? { kind: MENTION, id: ref.alias, title: ref.title } : undefined)
 
   // Once resolved, the pane follows the reference, not the slug or ID it was opened with.
@@ -527,13 +556,35 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
       )}
 
       {tab === 'doc' && (
-        <div className="gunk-pane__scroll gunk-doc" ref={docRef}>
+        <div className="gunk-doc-editor" ref={docRef}>
           <div className="gunk-doc__meta">
             <span>{ref.alias}</span>
-            <span>textRev {view.item.textRev}</span>
+            <span>textRev {draft?.rev ?? view.item.textRev}</span>
             <span>{view.files.length} file{view.files.length === 1 ? '' : 's'}</span>
+            {draft && (draft.error ? (
+              <>
+                <span className="gunk-error">{draft.error}</span>
+                {view.role === 'write' && <button className="gunk-btn" onClick={() => void draft.save()}>Retry save</button>}
+                <button className="gunk-btn" onClick={() => {
+                  drafts.delete(place)
+                  setNonce((n) => n + 1)
+                }}>Discard edits and reload</button>
+              </>
+            ) : draft.saving ? 'Saving…' : draft.dirty ? 'Unsaved' : view.role === 'write' ? 'Saved' : 'Read only')}
           </div>
-          {view.body ? <Markdown text={view.body} /> : <PaneMessage>Markdown body is empty.</PaneMessage>}
+          {draft && (
+            <TextEditor
+              key={place}
+              value={draft.value}
+              revision={draft.rev}
+              mode="live"
+              place={place}
+              placeholder="Write Markdown…"
+              readOnly={view.role === 'read'}
+              onChange={(value) => draft.change(value)}
+              onSave={() => { if (view.role === 'write') void draft.save() }}
+            />
+          )}
         </div>
       )}
 
@@ -630,6 +681,11 @@ function GunkHeaderChip({ machine, thread }: { machine: MachineEntry; thread: Th
           {watchingCount > 0 && (
             <ThreadMenuItem icon={BellIcon} onClick={() => void dispatch('gunk.unwatch', { thread: thread.id }, { machine: machine.id })}>
               Stop all watches ({watchingCount})
+            </ThreadMenuItem>
+          )}
+          {(items.length > 0 || watchingCount > 0) && (
+            <ThreadMenuItem icon={GlobeIcon} onClick={() => void dispatch('gunk.clear', { thread: thread.id }, { machine: machine.id })}>
+              Clear linked items
             </ThreadMenuItem>
           )}
         </>
@@ -741,6 +797,16 @@ export default defineUiExtension({
         line-height: 16px;
         color: var(--superego-muted);
         font-family: var(--superego-mono);
+      }
+      .gunk-doc-editor {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .gunk-doc-editor .gunk-doc__meta {
+        margin: 0;
+        padding: 6px 12px;
       }
       .gunk-doc__meta {
         display: flex;

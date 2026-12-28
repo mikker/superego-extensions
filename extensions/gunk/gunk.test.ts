@@ -217,6 +217,16 @@ function makeFakeGunk() {
       })
     }
 
+    if (method === 'PUT' && rest === '/text') {
+      const headers = new Headers(init?.headers)
+      expect(headers.get('content-type')).toBe('text/markdown; charset=utf-8')
+      if (headers.get('if-match') !== `"t${rec.meta.textRev}"`) {
+        return Response.json({ error: { code: 'conflict', message: 'stale' } }, { status: 412 })
+      }
+      rec.body = String(init?.body)
+      return Response.json({ textRev: ++rec.meta.textRev })
+    }
+
     if (method === 'POST' && rest === '/text/patch') {
       const { oldText, newText } = JSON.parse(String(init?.body ?? '{}')) as { oldText: string; newText: string }
       if (!rec.body.includes(oldText)) return Response.json({ error: { code: 'conflict', message: 'not found' } }, { status: 409 })
@@ -486,6 +496,24 @@ describe('tools and references', () => {
     expect(said).not.toMatch(SECRETS)
     expect(await daemon.call('probe.mention', { thread: thread.id, id: 'g_aaaaaaaa' })).toBeNull()
     expect(fake.get(A, rec.meta.id)!.data).toEqual({ done: true })
+  })
+
+  it('saves Markdown only at the draft revision and on the original server', async () => {
+    const fake = makeFakeGunk()
+    const a = fake.create(A, { title: 'Draft' })
+    const b = fake.create(B, { title: 'Other', body: 'untouched' })
+    const daemon = await start(fake)
+    const thread = (await daemon.thread()).id
+    const opened = await daemon.call<GunkOpenView>('gunk.open', { target: a.meta.id, thread })
+    const params = { thread, item: opened.ref!.alias, body: '# Edited', ifRev: 1 }
+    expect(await daemon.dispatch('gunk.saveText', params)).toEqual({ textRev: 2 })
+    await expect(daemon.dispatch('gunk.saveText', { ...params, body: 'stale' })).rejects.toThrow(/changed elsewhere/)
+    expect(a.body).toBe('# Edited')
+    await daemon.dispatch('gunk.saveText', { ...params, body: '', ifRev: 2 })
+    expect(a.body).toBe('')
+    await daemon.dispatch('settings.set', { key: KEY.url, value: B })
+    await expect(daemon.dispatch('gunk.saveText', params)).rejects.toThrow(/server/i)
+    expect(b.body).toBe('untouched')
   })
 
   it('never takes one server’s reference for another’s item with the same ID, and says why each can’t open', async () => {

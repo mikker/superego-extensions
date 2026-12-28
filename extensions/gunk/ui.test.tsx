@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { mountUi, testDaemon, type TestDaemon, type TestWindow } from 'superego/testing'
 import { gunkExtension } from './daemon.ts'
+import { Draft } from './draft.ts'
 import ui from './ui.tsx'
 import { KEY, PANE, REFS_VALUE, type GunkItemMeta, type GunkOpenView, type GunkThreadState } from './shared.ts'
 import type { WebSocketLike } from './watch.ts'
@@ -29,7 +30,7 @@ class StubSocket implements WebSocketLike {
   }
 }
 
-function makeFakeFetch(): typeof fetch {
+function makeFakeFetch(app = true, role: 'read' | 'write' = 'write'): typeof fetch {
   const meta: GunkItemMeta = {
     id: '01UIITEM000000000000000001',
     slug: 'triage',
@@ -43,13 +44,14 @@ function makeFakeFetch(): typeof fetch {
     expiresAt: null,
     textRev: 3,
     dataRev: 5,
-    hasIndexHtml: true,
+    hasIndexHtml: app,
     fileCount: 1,
     totalBytes: 42,
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z',
   }
 
+  let markdown = '# Triage Notes\n\nAll systems **nominal**.'
   return async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
     const method = (init?.method ?? 'GET').toUpperCase()
@@ -62,16 +64,23 @@ function makeFakeFetch(): typeof fetch {
     if (method === 'GET' && url.pathname === `/api/items/${meta.id}`) {
       return Response.json({
         item: meta,
-        body: '# Triage Notes\n\nAll systems **nominal**.',
+        body: markdown,
         data: { submitted: false, count: 3 },
         files: [{ path: 'index.html', contentType: 'text/html', size: 42, etag: '"e1"', updatedAt: meta.updatedAt }],
       })
+    }
+    if (method === 'PUT' && url.pathname === `/api/items/${meta.id}/text`) {
+      if (new Headers(init?.headers).get('if-match') !== `"t${meta.textRev}"`) {
+        return Response.json({ error: { code: 'conflict', message: 'stale' } }, { status: 409 })
+      }
+      markdown = String(init?.body)
+      return Response.json({ textRev: ++meta.textRev })
     }
     if (method === 'POST' && url.pathname === `/api/items/${meta.id}/open`) {
       return Response.json({
         url: `https://gunk.work/c/cap_v${meta.accessVersion}/`,
         expiresAt: '2026-01-01T01:00:00Z',
-        role: 'write',
+        role,
       })
     }
     if (method === 'GET' && url.pathname === `/api/items/${meta.id}/history`) {
@@ -120,6 +129,13 @@ describe('gunk UI pane', () => {
 
     await pane.click('Doc')
     await window.until(() => pane.text().includes('Triage Notes'), 'doc rendered')
+    expect(pane.find('[role="textbox"][contenteditable="true"][data-language="markdown"]')).toBeTruthy()
+
+    const line = pane.find('.cm-line:last-child')!
+    line.textContent = 'Edited in the pane'
+    await window.until(() => pane.text().includes('textRev 4'), 'autosaved the edit')
+    const saved = await daemon.call<GunkOpenView>('gunk.open', { target: '01UIITEM000000000000000001', thread: thread.id })
+    expect(saved.state === 'ok' && saved.body).toContain('Edited in the pane')
 
     await pane.click('Data')
     await window.until(() => pane.text().includes('"count": 3'), 'data rendered')
@@ -140,6 +156,69 @@ describe('gunk UI pane', () => {
     await pane.click('All items')
     await window.until(() => pane.text().includes('In this thread'), 'thread references listed')
     expect(pane.text()).toMatch(/g_[a-z2-7]{8}/)
+    await daemon.dispatch('gunk.clear', { thread: thread.id })
+    await window.until(() => !pane.text().includes('In this thread'), 'linked items cleared')
+    expect(pane.text()).toContain('Triage Board')
+  })
+
+  async function plainDoc(role: 'read' | 'write') {
+    daemon = await testDaemon({ extensions: [gunkExtension({ fetch: makeFakeFetch(false, role) })] })
+    await daemon.dispatch('settings.set', { key: KEY.url, value: 'https://gunk.work' })
+    await daemon.setSecret(KEY.token, 'gk_ui_token')
+    const thread = (await daemon.thread()).id
+    window = await mountUi({ machines: [daemon], extensions: [ui], select: { thread } })
+    return { host: daemon, thread, app: window }
+  }
+
+  it('keeps a conflicting draft across tabs until explicitly discarded', async () => {
+    const { host, thread, app } = await plainDoc('write')
+    const opened = await host.call<GunkOpenView>('gunk.open', { target: '01UIITEM000000000000000001', thread })
+    const item = opened.ref!.alias
+    const pane = await app.render({ pane: { kind: PANE, params: { ref: item } }, thread })
+    await app.until(() => pane.text().includes('Triage Notes'), 'loaded revision 3')
+    await host.dispatch('gunk.saveText', { item, thread, ifRev: 3, body: 'Remote edit' })
+    pane.find('.cm-line:last-child')!.textContent = 'Local edit'
+    await app.until(() => pane.text().includes('changed elsewhere'), 'conflict shown')
+    await pane.click('App')
+    await app.until(() => Boolean(pane.find('iframe')), 'app opened')
+    await pane.click('Doc')
+    await app.until(() => pane.text().includes('Local edit'), 'draft retained')
+    await pane.click('Discard edits and reload')
+    await app.until(() => pane.text().includes('Remote edit'), 'fresh copy loaded')
+  })
+
+  it('opens plain documents in the editor by default and respects read-only access', async () => {
+    const { thread, app } = await plainDoc('read')
+    const pane = await app.render({ pane: { kind: PANE, params: { item: '01UIITEM000000000000000001' } }, thread })
+    await app.until(() => pane.text().includes('Triage Notes'), 'plain doc opened')
+    expect(pane.find('[role="textbox"][contenteditable="false"]')).toBeTruthy()
+    await pane.click('Data')
+    await app.until(() => pane.text().includes('"count": 3'), 'explicit tab kept')
+  })
+
+  it('serializes saves, keeps edits through refresh and conflict, and ignores stale echoes', async () => {
+    const writes: [string, number][] = []
+    const draft = new Draft('initial', 2, async (body, rev) => {
+      writes.push([body, rev])
+      if (rev === 3) throw new Error('conflict')
+      return rev + 1
+    }, () => {})
+    draft.change('first')
+    const saving = draft.save()
+    draft.change('second')
+    draft.refresh('elsewhere', 4)
+    await saving
+    expect(writes).toEqual([['first', 2], ['second', 3]])
+    expect(draft.error).toBe('conflict')
+    draft.refresh('elsewhere', 4)
+    expect(draft.value).toBe('second')
+    expect(draft.rev).toBe(3)
+    draft.change('first')
+    await draft.save()
+    draft.refresh('initial', 2)
+    expect(draft.value).toBe('first')
+    draft.refresh('elsewhere', 4)
+    expect(draft.value).toBe('elsewhere')
   })
 
   it('shows why a reference can’t open, keeps it until forgotten, and offers references to @', async () => {

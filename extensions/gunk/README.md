@@ -26,6 +26,13 @@ fresh capability each time it opens one.
 - A fork's copied transcript still names its items (this daemon keeps an alias index); it takes no watches, bindings
   or reviews.
 
+## Editing Markdown
+
+Items without an app open on **Doc**. Edits save automatically against the revision you opened. If another writer
+gets there first, the pane keeps your draft across tab changes. Copy it before discarding edits to reload the
+server copy, or before closing the pane. **Clear linked items** removes the thread’s references and stops their
+watches and bindings; it doesn’t delete the items or change the project pin.
+
 ## Watches and bindings
 
 - **Watches** (`gunk_watch`, the pane's Watch) wake or notify the thread on changes. They're bound to this daemon, the

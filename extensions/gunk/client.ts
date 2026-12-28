@@ -171,6 +171,13 @@ export class GunkClient {
     return this.json('POST', itemPath(item, '/text/patch'), { json: { oldText, newText }, signal })
   }
 
+  setText(item: string, body: string, ifRev: number): Promise<{ textRev: number }> {
+    return this.json('PUT', itemPath(item, '/text'), {
+      body,
+      headers: { 'Content-Type': 'text/markdown; charset=utf-8', 'If-Match': `"t${ifRev}"` },
+    })
+  }
+
   async getData(item: string, pointer = '', signal?: AbortSignal): Promise<{ value: unknown; dataRev: number | null }> {
     const res = await this.request('GET', itemPath(item, `/data${pointerPath(pointer)}`), { signal })
     const value = await res.json()

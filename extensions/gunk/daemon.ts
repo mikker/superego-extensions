@@ -215,7 +215,7 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
 
       const watchesValue = superego.scopedValue<WatchEntry[]>(WATCHES_VALUE, [])
       const watches = new WatchManager()
-      /** Revisions written by this daemon itself (`${item}:d${rev}` / `${item}:t${rev}`), by canonical ID: ignored by watches. */
+      /** Revisions written by this daemon itself (`${item}:d${rev}` / `${item}:t${rev}`), by ID for data and server-qualified alias for text: ignored by watches. */
       const ownRevs = new Set<string>()
       function noteOwnRev(item: string, kind: 'd' | 't', rev: number) {
         ownRevs.add(`${item}:${kind}${rev}`)
@@ -256,7 +256,9 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
       /** A client for a reference's own server: refused (`missing_server`) once the configured one is another. */
       async function clientFor(server: string): Promise<GunkClient> {
         if (server !== serverNow()) throw new RpcError('missing_server', MISSING_SERVER)
-        return client()
+        const c = await client()
+        if (serverKeyOf(c.baseUrl) !== server) throw new RpcError('missing_server', MISSING_SERVER)
+        return c
       }
 
       async function projectOf(thread: string) {
@@ -306,7 +308,7 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
         }
         let c: GunkClient
         try {
-          c = await client()
+          c = await clientFor(server)
         } catch (e) {
           throw problemError(problemOf(e))
         }
@@ -350,7 +352,7 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
         await superego.dispatch('pane.open', {
           thread,
           kind: PANE,
-          params: { ref: ref.alias, title: ref.title, ...(tab ? { tab } : {}) },
+          params: { ref: ref.alias, title: ref.title, tab: tab ?? (ref.app ? 'app' : 'doc') },
           title: ref.title,
         })
       }
@@ -449,7 +451,7 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
           return
         }
         // Ignore our own agent/daemon writes so we never self-notify or burn wake budget.
-        const revKey = event.kind === 'data' ? `${event.item}:d${event.dataRev}` : `${event.item}:t${event.textRev}`
+        const revKey = event.kind === 'data' ? `${event.item}:d${event.dataRev}` : `${spec.alias}:t${event.textRev}`
         if (ownRevs.has(revKey)) {
           // Its own write: what it now sees is the new baseline, so a restart doesn't take it for someone else's.
           if (event.kind === 'data') void checkSeen(threadId, spec)
@@ -1159,6 +1161,44 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
       // ── Actions (mutations from UI / CLI) ──────────────────────────────────────────────────────────────────────────
 
       superego.action(defineAction({
+        id: 'gunk.saveText',
+        title: 'Save Gunk Markdown',
+        expose: ['ui', 'cli'],
+        params: obj({ item: str({ minLength: 1 }), body: str(), ifRev: int({ minimum: 0 }), thread: opt(str()) }),
+        async run({ item, body, ifRev, thread }) {
+          try {
+            const ref = await lookupAlias(thread, item)
+            if (!ref || aliasOf(ref.server, ref.item) !== item) throw new RpcError('not_found', 'Unknown Gunk reference.')
+            const c = await clientFor(ref.server)
+            const { textRev } = await c.setText(ref.item, body, ifRev)
+            noteOwnRev(item, 't', textRev)
+            return { textRev }
+          } catch (e) {
+            if (e instanceof GunkApiError && (e.status === 409 || e.status === 412)) {
+              throw new RpcError('conflict', 'This document changed elsewhere. Copy your edits before reloading.')
+            }
+            throw toRpcError(e)
+          }
+        },
+      }))
+
+      superego.action(defineAction({
+        id: 'gunk.clear',
+        title: 'Clear linked Gunk items from this thread',
+        expose: ['ui', 'cli'],
+        thread: true,
+        params: obj({ thread: str({ minLength: 1 }) }),
+        async run({ thread }) {
+          await stopWatches(thread)
+          for (const b of (await readState(thread)).bindings ?? []) {
+            if (b.state === 'active') await stopBinding(thread, b.id, 'the reference was forgotten', { notice: false })
+          }
+          await editState(thread, ({ canvasItem, syncedGuestMarks, ...s }) => ({ ...s, refs: [] }))
+          return { cleared: true }
+        },
+      }))
+
+      superego.action(defineAction({
         id: 'gunk.share',
         title: 'Change Gunk item sharing',
         // The window's only: it answers share links, which a thread's shell (`superego do`) must never get.
@@ -1714,7 +1754,7 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
           const threadId = superego.threads.of(api.conversationId)
           const r = await resolveTarget(threadId, args.item, ctx.abortSignal)
           const res = await r.client.replaceText(r.meta.id, args.oldText, args.newText, ctx.abortSignal)
-          noteOwnRev(r.meta.id, 't', res.textRev)
+          noteOwnRev(r.alias, 't', res.textRev)
           return textOut({ ref: r.alias, textRev: res.textRev }, { ref: r.alias, textRev: res.textRev })
         },
       })
