@@ -199,6 +199,7 @@ it('the agent lists, searches, reads and archives', async () => {
 
 it('hears Fastmail push and moves the version on', async () => {
   const state = await connected()
+  await daemon!.until(() => server!.subscribed, 'push subscription')
   const before = state.value.version
   server!.bump()
   await state.until((s) => s.version > before, 'a new version after a push')

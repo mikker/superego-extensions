@@ -293,6 +293,7 @@ export async function startFakeJmap(data = fixture()) {
   return {
     url: `http://127.0.0.1:${port}/jmap/session`,
     emails, sent, contacts, mailboxes,
+    get subscribed() { return streams.size > 0 },
     /** Something changed on the server's side (new mail): tell the event source. */
     bump,
     close: () => new Promise<void>((resolve) => { for (const res of streams) res.end(); server.closeAllConnections(); server.close(() => resolve()) }),

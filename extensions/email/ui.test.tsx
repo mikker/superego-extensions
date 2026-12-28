@@ -92,6 +92,7 @@ it('triages from the keyboard: a archives, u undoes, k moves to the next thread'
 it('replies from the pane: the composer starts quoted, and Send & Archive sends and archives', async () => {
   const thread = await start()
   const pane = await shown!.render({ pane: { kind: 'email' }, thread: thread.id })
+  await shown!.until(() => pane.text().includes('Re: Lunch on Friday?'), 'the inbox')
   await pane.click('Re: Lunch on Friday?')
   await shown!.until(() => pane.find('.em-subject')?.textContent === 'Re: Lunch on Friday?', 'the thread')
   await pane.click('.em-toolbar [aria-label="Reply"]')
