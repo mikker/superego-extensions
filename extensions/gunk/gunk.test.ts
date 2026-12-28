@@ -505,7 +505,8 @@ describe('tools and references', () => {
     const daemon = await start(fake)
     const thread = (await daemon.thread()).id
     const opened = await daemon.call<GunkOpenView>('gunk.open', { target: a.meta.id, thread })
-    const params = { thread, item: opened.ref!.alias, body: '# Edited', ifRev: 1 }
+    if (opened.state !== 'ok') throw new Error(opened.message)
+    const params = { thread, item: opened.ref.alias, editKey: opened.editKey, body: '# Edited', ifRev: 1 }
     expect(await daemon.dispatch('gunk.saveText', params)).toEqual({ textRev: 2 })
     await expect(daemon.dispatch('gunk.saveText', { ...params, body: 'stale' })).rejects.toThrow(/changed elsewhere/)
     expect(a.body).toBe('# Edited')
@@ -514,6 +515,32 @@ describe('tools and references', () => {
     await daemon.dispatch('settings.set', { key: KEY.url, value: B })
     await expect(daemon.dispatch('gunk.saveText', params)).rejects.toThrow(/server/i)
     expect(b.body).toBe('untouched')
+  })
+
+  it('requires the edit key for the original mount even when alias, revision and origin match', async () => {
+    const fake = makeFakeGunk()
+    const a = fake.create(A, { title: 'On A' })
+    const b = fake.create(B, { title: 'On B', body: 'untouched' })
+    const fetch = fake.fetchImpl
+    fake.fetchImpl = (input, init) => {
+      const url = new URL(String(input))
+      const origin = url.pathname.startsWith('/a/') ? A : B
+      return fetch(origin + url.pathname.slice(2) + url.search, init)
+    }
+    const daemon = await start(fake, { url: `${A}/a/` })
+    const thread = (await daemon.thread()).id
+    const opened = await daemon.call<GunkOpenView>('gunk.open', { target: a.meta.id, thread })
+    if (opened.state !== 'ok') throw new Error(opened.message)
+    const params = { thread, item: opened.ref.alias, body: 'edit', ifRev: 1 }
+    await daemon.dispatch('settings.set', { key: KEY.url, value: `${A}/b` })
+    const other = await daemon.call<GunkOpenView>('gunk.open', { target: params.item, thread })
+    expect(other).toMatchObject({ state: 'ok', body: 'untouched', ref: { alias: params.item } })
+    await expect(daemon.dispatch('gunk.saveText', params)).rejects.toThrow()
+    await expect(daemon.dispatch('gunk.saveText', { ...params, editKey: opened.editKey })).rejects.toThrow(/server or item changed/)
+    expect(b.body).toBe('untouched')
+    await daemon.dispatch('settings.set', { key: KEY.url, value: `${A}/a` })
+    await daemon.dispatch('gunk.saveText', { ...params, editKey: opened.editKey })
+    expect(a.body).toBe('edit')
   })
 
   it('never takes one server’s reference for another’s item with the same ID, and says why each can’t open', async () => {
@@ -918,6 +945,21 @@ async function bound(opts: { model?: TestDaemonOptions['model']; data?: Record<s
 const count = (text: string, part: string) => text.split(part).length - 1
 
 describe('review fixes', () => {
+  it('clears unrelated items without interrupting a binding or its pending reviews', async () => {
+    const { fake, daemon, thread, binding, alias, submit } = await bound()
+    const extra = fake.create(A, { title: 'Unbound' })
+    await daemon.call('gunk.open', { thread: thread.id, target: extra.meta.id })
+    submit('before')
+    await until(daemon, thread.id, (s) => s.reviews?.length === 1, 'pending')
+    await daemon.dispatch('gunk.clear', { thread: thread.id })
+    const state = await stateOf(daemon, thread.id)
+    expect(state.refs.map((r) => r.alias)).toEqual([alias])
+    expect(state.bindings).toMatchObject([{ id: binding, state: 'active' }])
+    expect(state.reviews).toMatchObject([{ submission: 'before', state: 'pending' }])
+    submit('after')
+    await until(daemon, thread.id, (s) => s.reviews?.length === 2, 'still listening')
+  })
+
   it('two Sends at once deliver the entry once', async () => {
     const { daemon, thread, binding, submit } = await bound({ model: [say('Got it once.'), say('Got it twice.')] })
     submit('r1')

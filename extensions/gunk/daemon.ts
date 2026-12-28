@@ -16,7 +16,7 @@ import {
   type Json,
 } from 'superego'
 import {
-  collectLocalFiles, GunkApiError, GunkClient, normalizePointer, readLocalFile, toRpcError, type FetchLike,
+  collectLocalFiles, GunkApiError, GunkClient, itemPath, normalizePointer, readLocalFile, toRpcError, type FetchLike,
 } from './client.ts'
 import {
   about, ALIAS_RE, DEFAULT_URL, EMPTY_STATE, KEY, MENTION, normalizeBaseUrl, PANE, PIN_SETTING, REFS_VALUE, shareUrlsOf, WATCHES_VALUE,
@@ -334,14 +334,22 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
         return ref
       }
 
+      // References deliberately identify origins. Drafts must also distinguish mounts on that origin.
+      function editKeyFor(c: GunkClient, id: string) {
+        if (/[?#]/.test(c.baseUrl)) throw new RpcError('invalid', 'Gunk server URLs cannot contain a query or fragment.')
+        return createHash('sha256').update(c.url(itemPath(id, '/text'))).digest('base64url')
+      }
+
       /** The one way an item is opened: resolve, a fresh authorized view (capability for the pane only), remember. */
       async function openView(thread: string | undefined, target: string, opts: { includeContent?: boolean; role?: 'read' | 'write' } = {}): Promise<GunkOpenView> {
         const known = thread && ALIAS_RE.test(target) ? (await readState(thread)).refs.find((r) => r.alias === target) : undefined
         try {
           const r = await resolveTarget(thread, target)
+          const editKey = editKeyFor(r.client, r.meta.id)
           const opened = await r.client.openItem(r.meta.id, { includeContent: opts.includeContent ?? true, ...(opts.role ? { role: opts.role } : {}) })
+          if (opened.item.id !== r.meta.id) throw new RpcError('invalid', 'Gunk returned a different item.')
           const ref = await remember(thread, r.server, opened.item)
-          return { state: 'ok', ref: viewOf(ref), ...opened }
+          return { state: 'ok', ref: viewOf(ref), ...opened, editKey }
         } catch (e) {
           const p = problemOf(e)
           return { state: p.state, message: p.message, ...(known ? { ref: viewOf(known) } : {}) }
@@ -1164,13 +1172,15 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
         id: 'gunk.saveText',
         title: 'Save Gunk Markdown',
         expose: ['ui', 'cli'],
-        params: obj({ item: str({ minLength: 1 }), body: str(), ifRev: int({ minimum: 0 }), thread: opt(str()) }),
-        async run({ item, body, ifRev, thread }) {
+        params: obj({ item: str({ minLength: 1 }), editKey: str({ minLength: 1 }), body: str(), ifRev: int({ minimum: 0 }), thread: opt(str()) }),
+        async run({ item, editKey, body, ifRev, thread }) {
           try {
             const ref = await lookupAlias(thread, item)
             if (!ref || aliasOf(ref.server, ref.item) !== item) throw new RpcError('not_found', 'Unknown Gunk reference.')
             const c = await clientFor(ref.server)
+            if (editKey !== editKeyFor(c, ref.item)) throw new RpcError('missing_server', 'The Gunk server or item changed. Reopen the document.')
             const { textRev } = await c.setText(ref.item, body, ifRev)
+            if (!Number.isSafeInteger(textRev) || textRev <= ifRev) throw new RpcError('invalid', 'Gunk did not confirm a new revision.')
             noteOwnRev(item, 't', textRev)
             return { textRev }
           } catch (e) {
@@ -1184,16 +1194,24 @@ export function gunkExtension(options: GunkExtensionOptions = {}) {
 
       superego.action(defineAction({
         id: 'gunk.clear',
-        title: 'Clear linked Gunk items from this thread',
+        title: 'Clear unbound Gunk items from this thread',
         expose: ['ui', 'cli'],
         thread: true,
         params: obj({ thread: str({ minLength: 1 }) }),
         async run({ thread }) {
-          await stopWatches(thread)
-          for (const b of (await readState(thread)).bindings ?? []) {
-            if (b.state === 'active') await stopBinding(thread, b.id, 'the reference was forgotten', { notice: false })
-          }
-          await editState(thread, ({ canvasItem, syncedGuestMarks, ...s }) => ({ ...s, refs: [] }))
+          const stop: string[] = []
+          await editState(thread, ({ canvasItem, syncedGuestMarks, ...s }) => {
+            const bound = new Set(s.bindings?.filter((b) => b.state === 'active').map((b) => b.alias))
+            for (const w of s.watches ?? []) if (!bound.has(w.alias)) stop.push(w.key)
+            return {
+              ...s,
+              refs: s.refs.filter((r) => bound.has(r.alias)),
+              watches: s.watches?.filter((w) => bound.has(w.alias)) ?? [],
+              ...(canvasItem && bound.has(canvasItem) ? { canvasItem, syncedGuestMarks: syncedGuestMarks ?? [] } : {}),
+            }
+          })
+          for (const key of stop) watches.stop(thread, key)
+          publishWatches(thread)
           return { cleared: true }
         },
       }))

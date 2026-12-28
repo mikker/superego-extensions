@@ -161,8 +161,8 @@ describe('gunk UI pane', () => {
     expect(pane.text()).toContain('Triage Board')
   })
 
-  async function plainDoc(role: 'read' | 'write') {
-    daemon = await testDaemon({ extensions: [gunkExtension({ fetch: makeFakeFetch(false, role) })] })
+  async function plainDoc(fetch = makeFakeFetch(false)) {
+    daemon = await testDaemon({ extensions: [gunkExtension({ fetch })] })
     await daemon.dispatch('settings.set', { key: KEY.url, value: 'https://gunk.work' })
     await daemon.setSecret(KEY.token, 'gk_ui_token')
     const thread = (await daemon.thread()).id
@@ -171,24 +171,61 @@ describe('gunk UI pane', () => {
   }
 
   it('keeps a conflicting draft across tabs until explicitly discarded', async () => {
-    const { host, thread, app } = await plainDoc('write')
+    const { host, thread, app } = await plainDoc()
     const opened = await host.call<GunkOpenView>('gunk.open', { target: '01UIITEM000000000000000001', thread })
-    const item = opened.ref!.alias
+    if (opened.state !== 'ok') throw new Error(opened.message)
+    const item = opened.ref.alias
     const pane = await app.render({ pane: { kind: PANE, params: { ref: item } }, thread })
     await app.until(() => pane.text().includes('Triage Notes'), 'loaded revision 3')
-    await host.dispatch('gunk.saveText', { item, thread, ifRev: 3, body: 'Remote edit' })
+    await host.dispatch('gunk.saveText', { item, thread, editKey: opened.editKey, ifRev: 3, body: 'Remote edit' })
     pane.find('.cm-line:last-child')!.textContent = 'Local edit'
     await app.until(() => pane.text().includes('changed elsewhere'), 'conflict shown')
     await pane.click('App')
     await app.until(() => Boolean(pane.find('iframe')), 'app opened')
     await pane.click('Doc')
     await app.until(() => pane.text().includes('Local edit'), 'draft retained')
-    await pane.click('Discard edits and reload')
-    await app.until(() => pane.text().includes('Remote edit'), 'fresh copy loaded')
+    await pane.unmount()
+    const reopened = await app.render({ pane: { kind: PANE, params: { ref: item } }, thread })
+    await app.until(() => reopened.text().includes('Local edit'), 'conflict survives pane close')
+    expect(reopened.text()).toContain('changed elsewhere')
+    await reopened.click('Discard edits and reload')
+    await app.until(() => reopened.text().includes('Remote edit'), 'fresh copy loaded')
+  })
+
+  it('reattaches to a pending save, retains an offline draft and releases it after retry', async () => {
+    const serve = makeFakeFetch(false)
+    let fail!: () => void
+    const pending = new Promise<void>((resolve) => { fail = resolve })
+    let puts = 0
+    const { thread, app } = await plainDoc(async (input, init) => {
+      if (init?.method === 'PUT' && ++puts === 1) {
+        await pending
+        throw new Error('offline')
+      }
+      return serve(input, init)
+    })
+    const open = () => app.render({ pane: { kind: PANE, params: { item: '01UIITEM000000000000000001' } }, thread })
+    const first = await open()
+    await app.until(() => first.text().includes('Triage Notes'), 'doc loaded')
+    first.find('.cm-line:last-child')!.textContent = 'Unsynced edit'
+    await app.until(() => puts === 1, 'save pending')
+    await first.unmount()
+    const second = await open()
+    await app.until(() => second.text().includes('Unsynced edit'), 'pending edits visible')
+    expect(second.text()).toContain('Saving…')
+    fail()
+    await app.until(() => second.text().includes('Retry save'), 'failure reaches reopened pane')
+    await second.unmount()
+    const third = await open()
+    await app.until(() => third.text().includes('Unsynced edit'), 'offline draft retained')
+    expect(puts).toBe(1)
+    await third.click('Retry save')
+    await app.until(() => third.text().includes('textRev 4'), 'retry saved')
+    expect(puts).toBe(2)
   })
 
   it('opens plain documents in the editor by default and respects read-only access', async () => {
-    const { thread, app } = await plainDoc('read')
+    const { thread, app } = await plainDoc(makeFakeFetch(false, 'read'))
     const pane = await app.render({ pane: { kind: PANE, params: { item: '01UIITEM000000000000000001' } }, thread })
     await app.until(() => pane.text().includes('Triage Notes'), 'plain doc opened')
     expect(pane.find('[role="textbox"][contenteditable="false"]')).toBeTruthy()
@@ -198,14 +235,16 @@ describe('gunk UI pane', () => {
 
   it('serializes saves, keeps edits through refresh and conflict, and ignores stale echoes', async () => {
     const writes: [string, number][] = []
-    const draft = new Draft('initial', 2, async (body, rev) => {
+    const update = () => {}
+    const draft = Draft.open('serialization', 'initial', 2, update)
+    const write = async (body: string, rev: number) => {
       writes.push([body, rev])
       if (rev === 3) throw new Error('conflict')
       return rev + 1
-    }, () => {})
-    draft.change('first')
-    const saving = draft.save()
-    draft.change('second')
+    }
+    draft.change('first', write)
+    const saving = draft.save(write)
+    draft.change('second', write)
     draft.refresh('elsewhere', 4)
     await saving
     expect(writes).toEqual([['first', 2], ['second', 3]])
@@ -213,12 +252,16 @@ describe('gunk UI pane', () => {
     draft.refresh('elsewhere', 4)
     expect(draft.value).toBe('second')
     expect(draft.rev).toBe(3)
-    draft.change('first')
-    await draft.save()
+    draft.change('first', write)
+    await draft.save(write)
     draft.refresh('initial', 2)
     expect(draft.value).toBe('first')
     draft.refresh('elsewhere', 4)
     expect(draft.value).toBe('elsewhere')
+    draft.close(update, write)
+    const fresh = Draft.open('serialization', 'new session', 1, update)
+    expect(fresh.value).toBe('new session')
+    fresh.close(update, write)
   })
 
   it('shows why a reference can’t open, keeps it until forgotten, and offers references to @', async () => {

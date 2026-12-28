@@ -217,7 +217,7 @@ export type RefView = { alias: string; title: string; app: boolean }
 
 /** `gunk.open`: an authorized view of a reference, or why there's none. URLs here go to the pane only, never to state. */
 export type GunkOpenView =
-  | ({ state: 'ok'; ref: RefView } & GunkOpenResult)
+  | ({ state: 'ok'; ref: RefView; editKey: string } & GunkOpenResult)
   | { state: Exclude<RefStatus, 'ok'>; ref?: RefView; message: string }
 
 export type PinView = {

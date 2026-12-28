@@ -28,10 +28,12 @@ fresh capability each time it opens one.
 
 ## Editing Markdown
 
-Items without an app open on **Doc**. Edits save automatically against the revision you opened. If another writer
-gets there first, the pane keeps your draft across tab changes. Copy it before discarding edits to reload the
-server copy, or before closing the pane. **Clear linked items** removes the thread’s references and stops their
-watches and bindings; it doesn’t delete the items or change the project pin.
+Items without an app open on **Doc**. Saves require the revision and `editKey` from `gunk.open`; the key identifies
+both the item and its full server endpoint, including any base path. If a save fails, reopen the same document in
+the same thread and window to retry or copy your draft. Drafts stay in memory only, not across reloads or restarts.
+
+**Clear unbound items** removes references and watches except for items with active bindings. It leaves reviews,
+project pins and the items themselves alone.
 
 ## Watches and bindings
 

@@ -284,7 +284,6 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
   const params = (pane.params ?? {}) as { ref?: string; item?: string; title?: string; tab?: PaneTab }
   const [target, setTarget] = useState<string>((params.ref ?? params.item ?? '').trim())
   const [chosenTab, setTab] = useState(params.tab)
-  const [drafts] = useState(() => new Map<string, Draft>())
   const [, redraw] = useState(0)
   const [nonce, setNonce] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -319,28 +318,33 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
     if (!chosenTab && ref && !ref.app) setTab('doc')
   }, [chosenTab, ref?.alias, ref?.app])
 
-  const place = `gunk:${machine.id}:${thread.id}:${ref?.alias}`
-  const draft = drafts.get(place)
-  useEffect(() => {
-    if (data?.state !== 'ok' || typeof data.body !== 'string') return
-    const item = data.ref.alias
-    const existing = drafts.get(place)
-    if (existing) return existing.refresh(data.body, data.item.textRev)
-    drafts.set(place, new Draft(data.body, data.item.textRev, async (body, ifRev) => {
-      const result = await dispatch('gunk.saveText', { thread: thread.id, item, body, ifRev }, { machine: machine.id }) as { textRev: number }
-      return result.textRev
-    }, () => redraw((n) => n + 1)))
-    redraw((n) => n + 1)
-  }, [data, place])
-
+  const editKey = data?.state === 'ok' ? data.editKey : undefined
+  const item = ref?.alias
+  const place = JSON.stringify(['gunk', machine.id, thread.id, item, editKey])
+  const [active, setActive] = useState<Draft>()
+  const draft = active?.key === place ? active : undefined
+  const write = async (body: string, ifRev: number) => {
+    const result = await dispatch('gunk.saveText', { thread: thread.id, item, editKey, body, ifRev }, { machine: machine.id }) as { textRev: number }
+    return result.textRev
+  }
+  const body = data?.state === 'ok' ? data.body : undefined
+  const rev = data?.state === 'ok' ? data.item.textRev : undefined
+  const hasBody = typeof body === 'string' && rev !== undefined
   useEffect(() => {
     setSelection('')
+    if (!hasBody || !editKey) return
+    const update = () => redraw((n) => n + 1)
+    const doc = Draft.open(place, body, rev, update)
+    setActive(doc)
     return () => {
-      if (!draft || draft.error) return
-      if (draft.dirty || draft.saving) void draft.save()
-      else drafts.delete(place)
+      doc.close(update, write)
+      setActive(undefined)
     }
-  }, [draft, place])
+  }, [place, hasBody])
+
+  useEffect(() => {
+    if (hasBody) draft?.refresh(body, rev)
+  }, [draft, body, rev])
 
   usePaneMention(ref ? { kind: MENTION, id: ref.alias, title: ref.title } : undefined)
 
@@ -564,9 +568,9 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
             {draft && (draft.error ? (
               <>
                 <span className="gunk-error">{draft.error}</span>
-                {view.role === 'write' && <button className="gunk-btn" onClick={() => void draft.save()}>Retry save</button>}
+                {view.role === 'write' && <button className="gunk-btn" onClick={() => void draft.save(write)}>Retry save</button>}
                 <button className="gunk-btn" onClick={() => {
-                  drafts.delete(place)
+                  draft.discard()
                   setNonce((n) => n + 1)
                 }}>Discard edits and reload</button>
               </>
@@ -581,8 +585,8 @@ function GunkPane({ machine, thread, pane }: PaneProps) {
               place={place}
               placeholder="Write Markdown…"
               readOnly={view.role === 'read'}
-              onChange={(value) => draft.change(value)}
-              onSave={() => { if (view.role === 'write') void draft.save() }}
+              onChange={(value) => draft.change(value, write)}
+              onSave={() => { if (view.role === 'write') void draft.save(write) }}
             />
           )}
         </div>
@@ -685,7 +689,7 @@ function GunkHeaderChip({ machine, thread }: { machine: MachineEntry; thread: Th
           )}
           {(items.length > 0 || watchingCount > 0) && (
             <ThreadMenuItem icon={GlobeIcon} onClick={() => void dispatch('gunk.clear', { thread: thread.id }, { machine: machine.id })}>
-              Clear linked items
+              Clear unbound items
             </ThreadMenuItem>
           )}
         </>
